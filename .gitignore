@@ -1,0 +1,30 @@
+# OS specific
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Logs and temporary files
+*.log
+*.tmp
+.tmp/
+tmp/
+
+# If you ever generate credentials or keys locally
+*.pem
+*.key
+*.json  # Use with caution to not accidentally exclude valid json configs
+*-key.json
+
+# Tooling
+.bash_history
