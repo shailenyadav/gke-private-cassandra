@@ -1,0 +1,166 @@
+# ============================================================
+# 02-cassandra-green.yaml
+# Green environment — mirror of Blue with slot: green labels.
+#
+# Workflow:
+#   1.  Blue is LIVE (Service points at slot: blue).
+#   2.  Edit this file with your new Cassandra image / config.
+#   3.  kubectl apply -f 02-cassandra-green.yaml
+#   4.  Wait: kubectl rollout status statefulset/cassandra-green -n cassandra
+#   5.  Run smoke tests against the green headless service (port-forward).
+#   6.  Switch traffic: ./switch-slot.sh green   (< 5 s, zero downtime)
+#   7.  If anything is wrong:  ./switch-slot.sh blue   (instant rollback)
+#
+# Apply: kubectl apply -f 02-cassandra-green.yaml
+# ============================================================
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: cassandra-green-headless
+  namespace: cassandra
+  labels:
+    app: cassandra
+    slot: green
+spec:
+  clusterIP: None
+  selector:
+    app: cassandra
+    slot: green
+  ports:
+    - name: cql
+      port: 9042
+      targetPort: 9042
+    - name: internode
+      port: 7000
+      targetPort: 7000
+
+---
+
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: cassandra-green
+  namespace: cassandra
+  labels:
+    app: cassandra
+    slot: green
+spec:
+  serviceName: cassandra-green-headless
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cassandra
+      slot: green
+  template:
+    metadata:
+      labels:
+        app: cassandra
+        slot: green
+    spec:
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+
+      terminationGracePeriodSeconds: 60
+
+      containers:
+        - name: cassandra
+          # ── IMAGE — update this tag when deploying a new version ────────
+          # Format: REGION-docker.pkg.dev/PROJECT/REPO/IMAGE:TAG
+          # Replace YOUR_PROJECT before applying.
+          # Run bastion/setup-registry.sh to push a new version, then
+          # update the tag here and run: ./deploy.sh update green
+          #
+          # For production, pin to a digest instead of a tag:
+          #   image: us-central1-docker.pkg.dev/YOUR_PROJECT/cassandra-images/cassandra@sha256:...
+          image: us-central1-docker.pkg.dev/YOUR_PROJECT_ID /cassandra-images/cassandra:4.1.4 
+
+          ports:
+            - containerPort: 9042
+              name: cql
+            - containerPort: 7000
+              name: internode
+            - containerPort: 7199
+              name: jmx
+
+          env:
+            - name: MAX_HEAP_SIZE
+              valueFrom:
+                configMapKeyRef:
+                  name: cassandra-config
+                  key: MAX_HEAP_SIZE
+            - name: HEAP_NEWSIZE
+              valueFrom:
+                configMapKeyRef:
+                  name: cassandra-config
+                  key: HEAP_NEWSIZE
+            - name: CASSANDRA_CLUSTER_NAME
+              value: "cassandra-poc"
+            - name: CASSANDRA_DC
+              value: "dc1"
+            - name: CASSANDRA_RACK
+              value: "rack1"
+            - name: CASSANDRA_ENDPOINT_SNITCH
+              value: "GossipingPropertyFileSnitch"
+            - name: CASSANDRA_SEEDS
+              value: "cassandra-green-0.cassandra-green-headless.cassandra.svc.cluster.local"
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "768Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1536Mi"
+
+          startupProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -c
+                - "nodetool status | grep -E '^UN'"
+            failureThreshold: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+
+          readinessProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -c
+                - "nodetool status | grep -E '^UN'"
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+
+          livenessProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -c
+                - "nodetool status"
+            initialDelaySeconds: 90
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
+
+          volumeMounts:
+            - name: cassandra-data
+              mountPath: /var/lib/cassandra
+
+  volumeClaimTemplates:
+    - metadata:
+        name: cassandra-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: standard-rwo
+        resources:
+          requests:
+            storage: 10Gi

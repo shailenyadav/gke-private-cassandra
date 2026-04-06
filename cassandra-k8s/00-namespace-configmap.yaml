@@ -1,0 +1,39 @@
+# ============================================================
+# 00-namespace-configmap.yaml
+# Creates the isolated namespace and shared Cassandra config.
+# Apply first: kubectl apply -f 00-namespace-configmap.yaml
+# ============================================================
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cassandra
+  labels:
+    app: cassandra
+    managed-by: kubectl
+
+---
+
+# ConfigMap holds cassandra.yaml overrides shared by both Blue and Green pods.
+# Edit values here and redeploy only the target colour — no live-pod restarts needed.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cassandra-config
+  namespace: cassandra
+data:
+  # Cassandra JVM heap — keep small for PoC to stay within GKE free-tier node sizes.
+  # For a 2-vCPU / 4 GB node: 512 MB heap is safe.
+  MAX_HEAP_SIZE: "512M"
+  HEAP_NEWSIZE: "128M"
+
+  # Number of tokens per node. 16 is fine for a single-node PoC.
+  num_tokens: "16"
+
+  # Replication factor used when creating keyspaces in this PoC.
+  # With a single Cassandra pod this must stay at 1.
+  default_replication_factor: "1"
+
+  # Snitch tells Cassandra about your GCP topology.
+  # GossipingPropertyFileSnitch is the recommended choice for GKE.
+  endpoint_snitch: "GossipingPropertyFileSnitch"

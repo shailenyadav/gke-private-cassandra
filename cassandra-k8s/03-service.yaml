@@ -1,0 +1,86 @@
+# ============================================================
+# 03-service.yaml
+# The ONE service your application talks to.
+#
+# Security design:
+#   • type: ClusterIP  — never exposed outside the GCP VPC.
+#     No LoadBalancer, no NodePort, no public IP.
+#   • Only pods inside the same GKE cluster (or via Cloud SQL proxy /
+#     IAP tunnel) can reach port 9042.
+#
+# Blue-Green switching:
+#   The selector below controls which pod set receives traffic.
+#   Change  slot: blue  →  slot: green  (and vice-versa) to
+#   switch environments instantly.  Use switch-slot.sh to do this
+#   automatically without editing this file by hand.
+#
+# Apply: kubectl apply -f 03-service.yaml
+# ============================================================
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: cassandra
+  namespace: cassandra
+  labels:
+    app: cassandra
+  annotations:
+    # Human-readable record of which slot is currently live.
+    # Updated automatically by switch-slot.sh.
+    blue-green/active-slot: "blue"
+spec:
+  # ClusterIP = internal GCP VPC only. Never changes to LoadBalancer.
+  type: ClusterIP
+
+  # ── ACTIVE SLOT ───────────────────────────────────────────────────────
+  # Change this selector to switch all traffic between Blue and Green.
+  # This is the ONLY thing that changes during a blue-green cutover.
+  selector:
+    app: cassandra
+    slot: blue          # ← flip to "green" to cut over, "blue" to roll back
+
+  ports:
+    - name: cql
+      port: 9042
+      targetPort: 9042
+      protocol: TCP
+
+---
+
+# ── NetworkPolicy ─────────────────────────────────────────────────────────
+# Ensures that ONLY pods with the label  role: app  in the same namespace
+# (or any pod in the "monitoring" namespace) can reach Cassandra.
+# Everything else — including all external traffic — is denied at the
+# network layer, adding a second line of defence beyond ClusterIP.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cassandra-ingress-policy
+  namespace: cassandra
+spec:
+  podSelector:
+    matchLabels:
+      app: cassandra
+  policyTypes:
+    - Ingress
+  ingress:
+    # Allow your application pods (label them role: app in their namespace)
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: default
+          podSelector:
+            matchLabels:
+              role: app
+      ports:
+        - protocol: TCP
+          port: 9042
+
+    # Allow Prometheus / Grafana scraping from a monitoring namespace
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 7199     # JMX / metrics

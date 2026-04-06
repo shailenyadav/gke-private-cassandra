@@ -1,0 +1,179 @@
+# ============================================================
+# 01-cassandra-blue.yaml
+# Blue environment — one of two parallel Cassandra deployments.
+#
+# Blue-Green strategy:
+#   • "Blue" and "Green" are identical StatefulSets running side-by-side.
+#   • The active Service (02-service.yaml) points at whichever slot
+#     has the label  slot: blue  or  slot: green.
+#   • To deploy a new version: update THIS file (or green), apply it,
+#     wait for Ready, then switch the Service selector.
+#   • To roll back: switch the Service selector back — takes < 5 seconds.
+#
+# Apply: kubectl apply -f 01-cassandra-blue.yaml
+# ============================================================
+
+# Headless Service required by StatefulSet for stable pod DNS names.
+# This is NOT the traffic service — it is internal bookkeeping only.
+apiVersion: v1
+kind: Service
+metadata:
+  name: cassandra-blue-headless
+  namespace: cassandra
+  labels:
+    app: cassandra
+    slot: blue
+spec:
+  clusterIP: None          # headless — no load-balancing, just DNS
+  selector:
+    app: cassandra
+    slot: blue
+  ports:
+    - name: cql
+      port: 9042
+      targetPort: 9042
+    - name: internode
+      port: 7000
+      targetPort: 7000
+
+---
+
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: cassandra-blue
+  namespace: cassandra
+  labels:
+    app: cassandra
+    slot: blue
+spec:
+  serviceName: cassandra-blue-headless
+  replicas: 1             # PoC: 1 replica keeps costs minimal.
+                          # Scale to 3 for a production ring.
+  selector:
+    matchLabels:
+      app: cassandra
+      slot: blue
+  template:
+    metadata:
+      labels:
+        app: cassandra
+        slot: blue
+    spec:
+      # ── Security: never run Cassandra as root ──────────────────────────
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+
+      terminationGracePeriodSeconds: 60   # gives Cassandra time to drain
+
+      containers:
+        - name: cassandra
+          # ── IMAGE — pulled from your private Artifact Registry ───────────
+          # Format: REGION-docker.pkg.dev/PROJECT/REPO/IMAGE:TAG
+          # Replace the placeholders before applying:
+          #   REGION  → e.g. us-central1
+          #   PROJECT → your GCP project ID
+          # Run bastion/setup-registry.sh once to push the image first.
+          #
+          # For extra integrity in production, replace the tag with a digest:
+          #   image: us-central1-docker.pkg.dev/PROJECT/cassandra-images/cassandra@sha256:...
+          image: us-central1-docker.pkg.dev/YOUR_PROJECT_ID /cassandra-images/cassandra:4.1.4 
+
+          ports:
+            - containerPort: 9042   # CQL (client)
+              name: cql
+            - containerPort: 7000   # inter-node gossip
+              name: internode
+            - containerPort: 7199   # JMX (monitoring / nodetool)
+              name: jmx
+
+          # ── Environment ──────────────────────────────────────────────
+          env:
+            - name: MAX_HEAP_SIZE
+              valueFrom:
+                configMapKeyRef:
+                  name: cassandra-config
+                  key: MAX_HEAP_SIZE
+            - name: HEAP_NEWSIZE
+              valueFrom:
+                configMapKeyRef:
+                  name: cassandra-config
+                  key: HEAP_NEWSIZE
+            - name: CASSANDRA_CLUSTER_NAME
+              value: "cassandra-poc"
+            - name: CASSANDRA_DC
+              value: "dc1"
+            - name: CASSANDRA_RACK
+              value: "rack1"
+            - name: CASSANDRA_ENDPOINT_SNITCH
+              value: "GossipingPropertyFileSnitch"
+            # Single-node PoC: seed is itself.
+            - name: CASSANDRA_SEEDS
+              value: "cassandra-blue-0.cassandra-blue-headless.cassandra.svc.cluster.local"
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+
+          # ── Resource limits (GKE e2-small / free-tier friendly) ───────
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "768Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1536Mi"
+
+          # ── Health checks ─────────────────────────────────────────────
+          # Startup: give Cassandra up to 5 min to initialise on first boot.
+          startupProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -c
+                - "nodetool status | grep -E '^UN'"
+            failureThreshold: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+
+          # Readiness: pod only enters Service rotation when the node is Up+Normal.
+          readinessProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -c
+                - "nodetool status | grep -E '^UN'"
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+
+          # Liveness: restart if the node hangs completely.
+          livenessProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -c
+                - "nodetool status"
+            initialDelaySeconds: 90
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
+
+          # ── Persistent storage ─────────────────────────────────────────
+          volumeMounts:
+            - name: cassandra-data
+              mountPath: /var/lib/cassandra
+
+  # PVC template — GKE will provision a Persistent Disk automatically.
+  volumeClaimTemplates:
+    - metadata:
+        name: cassandra-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: standard-rwo    # GKE standard persistent disk
+        resources:
+          requests:
+            storage: 10Gi               # 10 GB is plenty for a PoC
